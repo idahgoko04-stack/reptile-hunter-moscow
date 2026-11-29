@@ -5,18 +5,15 @@ on:
   push:
     branches: [ main, master ]
   schedule:
-    # Автоматический перезапуск каждые 30 минут, если предыдущий 5-часовой цикл завершился
     - cron: '*/30 * * * *'
-
-# Гарантирует, что одновременно работает ровно 1 экземпляр бота (без конфликта getUpdates в Telegram)
-concurrency:
-  group: reptile-hunter-daemon
-  cancel-in-progress: false
 
 jobs:
   monitor:
     runs-on: ubuntu-latest
     timeout-minutes: 340
+    concurrency:
+      group: reptile-hunter-daemon
+      cancel-in-progress: false
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -52,5 +49,4 @@ jobs:
           SPAM_MAX_REPEATS: "20"
           LOCAL_PC_SIREN: "false"
         run: |
-          # Запускаем бота на 5 часов 20 минут, после чего он штатно сохраняет базу и передает эстафету следующему запуску
           timeout --preserve-status 19200 python bot.py || true
