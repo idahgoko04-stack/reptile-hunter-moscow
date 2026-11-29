@@ -9,6 +9,34 @@ from storage import Listing, Storage
 
 logger = logging.getLogger("reptile_hunter.notifier")
 
+# Постоянная нижняя клавиатура в Telegram для быстрого принудительного поиска в 1 тап
+MAIN_REPLY_KEYBOARD = {
+    "keyboard": [
+        [{"text": "🔄 Принудительный поиск сейчас"}],
+        [{"text": "📋 Показать все актуальные"}, {"text": "📊 Статус"}],
+        [{"text": "🛑 Остановить дозвон и повторы"}],
+    ],
+    "resize_keyboard": True,
+    "is_persistent": True,
+}
+
+SCAN_INLINE_KEYBOARD = {
+    "inline_keyboard": [
+        [
+            {
+                "text": "🔄 ИСКАТЬ ЗАНОВО ПО ВСЕМ ПЛОЩАДКАМ",
+                "callback_data": "force_scan",
+            }
+        ],
+        [
+            {
+                "text": "📋 ПОКАЗАТЬ ВСЕ АКТУАЛЬНЫЕ ЛОТЫ",
+                "callback_data": "force_all",
+            }
+        ],
+    ]
+}
+
 
 class AlarmEngine:
     """
@@ -111,6 +139,12 @@ class AlarmEngine:
                     {
                         "text": "🛑 Я УВИДЕЛ — ОСТАНОВИТЬ ДОЗВОН И ПОВТОРЫ",
                         "callback_data": f"ack:{short_id}",
+                    }
+                ],
+                [
+                    {
+                        "text": "🔄 ИСКАТЬ ЗАНОВО ПО ВСЕМ ПЛОЩАДКАМ",
+                        "callback_data": "force_scan",
                     }
                 ],
             ]
