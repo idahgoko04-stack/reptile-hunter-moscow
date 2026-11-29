@@ -43,8 +43,6 @@ class ReptileHunterBot:
     async def handle_manual_force_scan(self, chat_id: str, show_all_even_if_seen: bool = False) -> None:
         """
         Принудительный поиск по всем площадкам по нажатию кнопки пользователем.
-        Если найдены новые — запускает по ним боевое уведомление (+ дозвон).
-        Если новых с прошлого раза нет (или нажата кнопка «Показать все актуальные») — выводит список всех текущих лотов с кнопками.
         """
         if self._scan_lock.locked():
             await self.alarm.send_tg_message(
@@ -79,7 +77,6 @@ class ReptileHunterBot:
                     self.alarm.start_alarm(item)
                 return
 
-            # Если новых нет (или пользователь попросил показать все актуальные лоты на площадках)
             if not found:
                 await self.alarm.send_tg_message(
                     "📭 <b>Все площадки проверены.</b>\n"
@@ -111,7 +108,7 @@ class ReptileHunterBot:
             )
 
     async def telegram_listener_loop(self) -> None:
-        """Слушает нажатия инлайн-кнопок, кнопок нижнего меню и команд /start, /scan, /stop, /test, /status."""
+        """Слушает нажатия кнопки «✅ ПРОЧИТАЛ», принудительного поиска и команд в Telegram."""
         if not self.cfg.tg_bot_token:
             logger.warning("TG_BOT_TOKEN не задан в .env — отправка сообщений в Telegram ожидает настройки токена.")
             return
@@ -119,15 +116,13 @@ class ReptileHunterBot:
         logger.info("Запущен слушатель команд и кнопок Telegram...")
         base_url = f"https://api.telegram.org/bot{self.cfg.tg_bot_token}/getUpdates"
 
-        # При старте отправляем панель с кнопками принудительного поиска
         if self.cfg.tg_chat_id:
             await self.alarm.send_tg_message(
-                "🟢 <b>Панель управления мониторингом обновлена!</b>\n"
-                "Теперь ты можешь в любой момент запустить принудительный поиск по всем площадкам кнопкой ниже:",
+                "🟢 <b>Бот обновлён!</b> Добавлена кнопка <b>«✅ ПРОЧИТАЛ»</b> (под каждым сообщением и в нижнем меню) для мгновенной отметки и остановки повторов/дозвона:",
                 reply_markup=MAIN_REPLY_KEYBOARD,
             )
             await self.alarm.send_tg_message(
-                "👇 <b>Быстрые кнопки принудительного поиска:</b>",
+                "👇 <b>Панель быстрого управления:</b>",
                 reply_markup=SCAN_INLINE_KEYBOARD,
             )
 
@@ -151,17 +146,43 @@ class ReptileHunterBot:
                     if cb:
                         cb_id = cb["id"]
                         cb_data = cb.get("data", "")
-                        chat_id = str(cb.get("message", {}).get("chat", {}).get("id", ""))
+                        msg_obj = cb.get("message") or {}
+                        chat_id = str((msg_obj.get("chat") or {}).get("id", ""))
+                        message_id = msg_obj.get("message_id")
+
                         if cb_data.startswith("ack:"):
                             short_id = cb_data.split("ack:", 1)[1]
-                            stopped = self.alarm.stop_alarm(short_id)
-                            msg = "Дозвон и повторные сообщения остановлены." if stopped else "Повторы уже остановлены."
-                            await self._answer_callback(cb_id, msg)
-                            await self.alarm.send_tg_message(
-                                f"✅ <b>{msg}</b>",
-                                reply_markup=SCAN_INLINE_KEYBOARD,
-                                chat_id=chat_id,
+                            self.alarm.stop_alarm(short_id)
+                            await self._answer_callback(cb_id, "☑️ Отмечено прочитанным! Повторы и дозвон остановлены.")
+                            if chat_id and message_id:
+                                await self.alarm.edit_message_reply_markup(
+                                    chat_id=chat_id,
+                                    message_id=message_id,
+                                    reply_markup=self.alarm.build_read_keyboard_for_short_id(short_id),
+                                )
+                        elif cb_data == "read_all":
+                            stopped_cnt = self.alarm.stop_all_alarms()
+                            await self._answer_callback(
+                                cb_id,
+                                f"☑️ Всё отмечено прочитанным! Остановлено активных уведомлений: {stopped_cnt}",
                             )
+                            if chat_id and message_id:
+                                read_kb = {
+                                    "inline_keyboard": [
+                                        [
+                                            {"text": "☑️ ПРОЧИТАНО", "callback_data": "read_all"},
+                                            {"text": "🔄 ИСКАТЬ ЗАНОВО", "callback_data": "force_scan"},
+                                        ],
+                                        [
+                                            {"text": "📋 ПОКАЗАТЬ ВСЕ АКТУАЛЬНЫЕ ЛОТЫ", "callback_data": "force_all"}
+                                        ],
+                                    ]
+                                }
+                                await self.alarm.edit_message_reply_markup(
+                                    chat_id=chat_id,
+                                    message_id=message_id,
+                                    reply_markup=read_kb,
+                                )
                         elif cb_data == "force_scan":
                             await self._answer_callback(cb_id, "Запускаю принудительный поиск...")
                             asyncio.create_task(self.handle_manual_force_scan(chat_id, show_all_even_if_seen=False))
@@ -185,13 +206,25 @@ class ReptileHunterBot:
                     if text.startswith("/start"):
                         await self.alarm.send_tg_message(
                             "🦎 <b>Охотник за террариумами и ящерицами (Москва) активен!</b>\n\n"
-                            "Режим: <b>1 сообщение с повтором каждые 15 сек + голосовой дозвон в Telegram</b>.\n\n"
-                            "Используй кнопки внизу экрана или под этим сообщением для принудительного поиска:",
+                            "Режим: <b>1 сообщение с повтором каждые 15 сек + голосовой дозвон в Telegram</b>.\n"
+                            "Как только увидел объявление — жми <b>«✅ ПРОЧИТАЛ»</b>, чтобы остановить повторы и дозвон:",
                             reply_markup=MAIN_REPLY_KEYBOARD,
                             chat_id=chat_id,
                         )
                         await self.alarm.send_tg_message(
-                            "👇 <b>Нажми для принудительного обхода всех площадок:</b>",
+                            "👇 <b>Быстрые кнопки управления:</b>",
+                            reply_markup=SCAN_INLINE_KEYBOARD,
+                            chat_id=chat_id,
+                        )
+                    elif (
+                        "прочитал" in low_text
+                        or text.startswith("/read")
+                        or text.startswith("/stop")
+                        or "остановить" in low_text
+                    ):
+                        stopped_count = self.alarm.stop_all_alarms()
+                        await self.alarm.send_tg_message(
+                            f"☑️ <b>Отмечено как прочитанное!</b> Все активные повторы и дозвоны остановлены ({stopped_count} шт.).",
                             reply_markup=SCAN_INLINE_KEYBOARD,
                             chat_id=chat_id,
                         )
@@ -204,20 +237,13 @@ class ReptileHunterBot:
                         asyncio.create_task(self.handle_manual_force_scan(chat_id, show_all_even_if_seen=False))
                     elif "все актуальные" in low_text or text.startswith("/all"):
                         asyncio.create_task(self.handle_manual_force_scan(chat_id, show_all_even_if_seen=True))
-                    elif text.startswith("/stop") or "остановить дозвон" in low_text:
-                        stopped_count = self.alarm.stop_all_alarms()
-                        await self.alarm.send_tg_message(
-                            f"🛑 <b>Все активные повторы и дозвоны остановлены ({stopped_count} шт.).</b>",
-                            reply_markup=SCAN_INLINE_KEYBOARD,
-                            chat_id=chat_id,
-                        )
                     elif text.startswith("/status") or "статус" in low_text:
                         seen_total = self.storage.count_seen()
                         active_cnt = len(self.alarm.active_alarms)
                         await self.alarm.send_tg_message(
                             f"📊 <b>Статус мониторинга (Москва):</b>\n"
                             f"• Реальных объявлений в базе: <b>{seen_total}</b>\n"
-                            f"• Активных дозвонов сейчас: <b>{active_cnt}</b>\n"
+                            f"• Активных непрочитанных дозвонов: <b>{active_cnt}</b>\n"
                             f"• Авто-интервал опроса: <b>каждые {self.cfg.poll_interval_sec} сек.</b>\n"
                             f"• Лимит цены (даром / символическая): <b>до {self.cfg.max_price_rub} ₽</b>",
                             reply_markup=SCAN_INLINE_KEYBOARD,
