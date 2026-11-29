@@ -17,6 +17,10 @@ class Listing:
     category: str = "🦎 Рептилия / Террариум"
 
 
+def normalize_title(title: str) -> str:
+    return " ".join((title or "").lower().split())[:120]
+
+
 class Storage:
     def __init__(self, db_path: Path):
         self.db_path = db_path
@@ -39,6 +43,61 @@ class Storage:
                 )
                 """
             )
+            self.conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS blacklisted_items (
+                    item_id TEXT PRIMARY KEY,
+                    norm_title TEXT NOT NULL,
+                    created_at INTEGER NOT NULL
+                )
+                """
+            )
+
+    def is_blacklisted(self, item_id: str, title: str = "") -> bool:
+        short_id = item_id[:48]
+        cur = self.conn.execute(
+            "SELECT 1 FROM blacklisted_items WHERE item_id = ? OR item_id LIKE ? LIMIT 1",
+            (item_id, f"{short_id}%"),
+        )
+        if cur.fetchone() is not None:
+            return True
+        norm = normalize_title(title)
+        if norm:
+            cur2 = self.conn.execute(
+                "SELECT 1 FROM blacklisted_items WHERE norm_title = ? LIMIT 1",
+                (norm,),
+            )
+            if cur2.fetchone() is not None:
+                return True
+        return False
+
+    def blacklist_item(self, short_or_full_id: str, title: str = "") -> None:
+        norm = normalize_title(title)
+        if not norm:
+            cur = self.conn.execute(
+                "SELECT title FROM seen_listings WHERE item_id LIKE ? LIMIT 1",
+                (f"{short_or_full_id}%",),
+            )
+            row = cur.fetchone()
+            if row and row[0]:
+                norm = normalize_title(row[0])
+        with self.conn:
+            self.conn.execute(
+                """
+                INSERT OR REPLACE INTO blacklisted_items (item_id, norm_title, created_at)
+                VALUES (?, ?, ?)
+                """,
+                (short_or_full_id, norm or short_or_full_id, int(time.time())),
+            )
+            self.conn.execute(
+                "UPDATE seen_listings SET acknowledged = 1 WHERE item_id LIKE ?",
+                (f"{short_or_full_id}%",),
+            )
+
+    def count_blacklisted(self) -> int:
+        cur = self.conn.execute("SELECT COUNT(*) FROM blacklisted_items")
+        row = cur.fetchone()
+        return row[0] if row else 0
 
     def is_seen(self, item_id: str) -> bool:
         cur = self.conn.execute(
