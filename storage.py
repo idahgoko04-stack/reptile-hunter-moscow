@@ -73,9 +73,13 @@ class Storage:
     def acknowledge(self, item_id: str) -> None:
         with self.conn:
             self.conn.execute(
-                "UPDATE seen_listings SET acknowledged = 1 WHERE item_id = ?",
-                (item_id,),
+                "UPDATE seen_listings SET acknowledged = 1 WHERE item_id LIKE ?",
+                (f"{item_id}%",),
             )
+
+    def acknowledge_all(self) -> None:
+        with self.conn:
+            self.conn.execute("UPDATE seen_listings SET acknowledged = 1")
 
     def count_seen(self) -> int:
         cur = self.conn.execute("SELECT COUNT(*) FROM seen_listings")
