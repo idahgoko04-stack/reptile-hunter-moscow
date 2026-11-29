@@ -52,6 +52,7 @@ class AlarmEngine:
         self.storage = storage
         self.active_alarms: dict[str, asyncio.Task] = {}
         self.listing_urls: dict[str, str] = {}
+        self.listing_titles: dict[str, str] = {}
 
     async def trigger_telegram_voice_call(self, listing: Listing) -> None:
         """
@@ -127,12 +128,14 @@ class AlarmEngine:
         except Exception:
             pass
 
-    def _build_card_html(self, listing: Listing, repeat_idx: int = 0) -> str:
-        header = (
-            "🚨 <b>СРОЧНО! НОВОЕ ОБЪЯВЛЕНИЕ (+ ДОЗВОН)!</b> 🚨"
-            if repeat_idx == 0
-            else f"🔔 <b>ПОВТОР #{repeat_idx} — ОБЪЯВЛЕНИЕ ЖДЕТ!</b> 🔔"
-        )
+    def build_card_html(self, listing: Listing, repeat_idx: int = 0, is_digest: bool = False) -> str:
+        if is_digest:
+            header = f"📌 <b>{html.escape(listing.category)}</b>"
+        elif repeat_idx == 0:
+            header = "🚨 <b>СРОЧНО! НОВОЕ ОБЪЯВЛЕНИЕ (+ ДОЗВОН)!</b> 🚨"
+        else:
+            header = f"🔔 <b>ПОВТОР #{repeat_idx} — ОБЪЯВЛЕНИЕ ЖДЕТ!</b> 🔔"
+
         desc_block = (
             f"\n📝 <b>Описание:</b> <i>{html.escape(listing.description)}</i>"
             if listing.description
@@ -140,8 +143,7 @@ class AlarmEngine:
         )
         return (
             f"{header}\n\n"
-            f"🏷 <b>Категория:</b> {html.escape(listing.category)}\n"
-            f"📌 <b>Объявление:</b> <b>{html.escape(listing.title)}</b>\n"
+            f"🦎 <b>Объявление:</b> <b>{html.escape(listing.title)}</b>\n"
             f"💰 <b>Цена:</b> <code>{html.escape(listing.price)}</code>\n"
             f"📍 <b>Локация:</b> {html.escape(listing.location)}\n"
             f"📡 <b>Источник:</b> {html.escape(listing.source)}"
@@ -149,9 +151,10 @@ class AlarmEngine:
             f"🔗 <a href=\"{html.escape(listing.url)}\">👉 ОТКРЫТЬ И НАПИСАТЬ ПРОДАВЦУ 👈</a>"
         )
 
-    def _build_inline_keyboard(self, listing: Listing, is_read: bool = False) -> dict:
+    def build_inline_keyboard(self, listing: Listing, is_read: bool = False) -> dict:
         short_id = listing.item_id[:48]
         self.listing_urls[short_id] = listing.url
+        self.listing_titles[short_id] = listing.title
         read_btn = (
             {"text": "☑️ ПРОЧИТАНО", "callback_data": f"ack:{short_id}"}
             if is_read
@@ -168,7 +171,13 @@ class AlarmEngine:
                 [
                     read_btn,
                     {
-                        "text": "🔄 ИСКАТЬ ЗАНОВО",
+                        "text": "🚫 НЕ ДАРОМ / УСЛУГА",
+                        "callback_data": f"ban:{short_id}",
+                    },
+                ],
+                [
+                    {
+                        "text": "🔄 ИСКАТЬ ЗАНОВО ПО ВСЕМ ПЛОЩАДКАМ",
                         "callback_data": "force_scan",
                     },
                 ],
@@ -183,14 +192,37 @@ class AlarmEngine:
         rows.append(
             [
                 {"text": "☑️ ПРОЧИТАНО", "callback_data": f"ack:{short_id}"},
-                {"text": "🔄 ИСКАТЬ ЗАНОВО", "callback_data": "force_scan"},
+                {"text": "🚫 НЕ ДАРОМ / УСЛУГА", "callback_data": f"ban:{short_id}"},
+            ]
+        )
+        rows.append(
+            [
+                {"text": "🔄 ИСКАТЬ ЗАНОВО ПО ВСЕМ ПЛОЩАДКАМ", "callback_data": "force_scan"},
             ]
         )
         return {"inline_keyboard": rows}
 
+    def build_banned_keyboard_for_short_id(self, short_id: str) -> dict:
+        return {
+            "inline_keyboard": [
+                [
+                    {
+                        "text": "🚫 В ЧС: НЕ ДАРОМ / УСЛУГА (СКРЫТО НАВСЕГДА)",
+                        "callback_data": f"ack:{short_id}",
+                    }
+                ],
+                [
+                    {
+                        "text": "🔄 ИСКАТЬ ЗАНОВО ПО ВСЕМ ПЛОЩАДКАМ",
+                        "callback_data": "force_scan",
+                    }
+                ],
+            ]
+        }
+
     async def _alarm_loop(self, listing: Listing) -> None:
         short_id = listing.item_id[:48]
-        kb = self._build_inline_keyboard(listing, is_read=False)
+        kb = self.build_inline_keyboard(listing, is_read=False)
 
         logger.info(
             "НАЙДЕНО: [%s] %s (%s) -> %s",
@@ -202,14 +234,14 @@ class AlarmEngine:
 
         # 1. Сразу запускаем голосовой дозвон в Telegram и отправляем ОДНО сообщение
         asyncio.create_task(self.trigger_telegram_voice_call(listing))
-        await self.send_tg_message(self._build_card_html(listing, repeat_idx=0), reply_markup=kb)
+        await self.send_tg_message(self.build_card_html(listing, repeat_idx=0), reply_markup=kb)
 
-        # 2. Каждые SPAM_REPEAT_INTERVAL_SEC секунд шлем по ОДНОМУ сообщению и повторяем дозвон, пока не нажмут «✅ ПРОЧИТАЛ»
+        # 2. Каждые SPAM_REPEAT_INTERVAL_SEC секунд шлем по ОДНОМУ сообщению и повторяем дозвон, пока не нажмут «✅ ПРОЧИТАЛ» или «🚫 НЕ ДАРОМ»
         for repeat in range(1, self.cfg.spam_max_repeats + 1):
             await asyncio.sleep(self.cfg.spam_repeat_interval_sec)
             if short_id not in self.active_alarms:
                 return
-            await self.send_tg_message(self._build_card_html(listing, repeat_idx=repeat), reply_markup=kb)
+            await self.send_tg_message(self.build_card_html(listing, repeat_idx=repeat), reply_markup=kb)
             if repeat % 2 == 0:
                 asyncio.create_task(self.trigger_telegram_voice_call(listing))
 
@@ -229,6 +261,13 @@ class AlarmEngine:
             task.cancel()
             return True
         return False
+
+    def ban_listing(self, short_id: str) -> None:
+        task = self.active_alarms.pop(short_id, None)
+        if task:
+            task.cancel()
+        title = self.listing_titles.get(short_id, "")
+        self.storage.blacklist_item(short_id, title=title)
 
     def stop_all_alarms(self) -> int:
         count = len(self.active_alarms)
