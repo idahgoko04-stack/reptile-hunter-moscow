@@ -9,12 +9,11 @@ from storage import Listing, Storage
 
 logger = logging.getLogger("reptile_hunter.notifier")
 
-# Постоянная нижняя клавиатура в Telegram для быстрого принудительного поиска в 1 тап
+# Постоянная нижняя клавиатура в Telegram
 MAIN_REPLY_KEYBOARD = {
     "keyboard": [
-        [{"text": "🔄 Принудительный поиск сейчас"}],
+        [{"text": "✅ Прочитал"}, {"text": "🔄 Принудительный поиск сейчас"}],
         [{"text": "📋 Показать все актуальные"}, {"text": "📊 Статус"}],
-        [{"text": "🛑 Остановить дозвон и повторы"}],
     ],
     "resize_keyboard": True,
     "is_persistent": True,
@@ -24,9 +23,13 @@ SCAN_INLINE_KEYBOARD = {
     "inline_keyboard": [
         [
             {
-                "text": "🔄 ИСКАТЬ ЗАНОВО ПО ВСЕМ ПЛОЩАДКАМ",
+                "text": "✅ ПРОЧИТАЛ",
+                "callback_data": "read_all",
+            },
+            {
+                "text": "🔄 ИСКАТЬ ЗАНОВО",
                 "callback_data": "force_scan",
-            }
+            },
         ],
         [
             {
@@ -48,6 +51,7 @@ class AlarmEngine:
         self.cfg = config
         self.storage = storage
         self.active_alarms: dict[str, asyncio.Task] = {}
+        self.listing_urls: dict[str, str] = {}
 
     async def trigger_telegram_voice_call(self, listing: Listing) -> None:
         """
@@ -103,6 +107,26 @@ class AlarmEngine:
             logger.warning("Ошибка отправки сообщения в Telegram: %s", e)
             return False
 
+    async def edit_message_reply_markup(
+        self,
+        chat_id: str,
+        message_id: int,
+        reply_markup: dict,
+    ) -> None:
+        if not self.cfg.tg_bot_token:
+            return
+        api_url = f"https://api.telegram.org/bot{self.cfg.tg_bot_token}/editMessageReplyMarkup"
+        payload = {
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "reply_markup": reply_markup,
+        }
+        try:
+            async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=False)) as session:
+                await session.post(api_url, json=payload, timeout=aiohttp.ClientTimeout(total=8))
+        except Exception:
+            pass
+
     def _build_card_html(self, listing: Listing, repeat_idx: int = 0) -> str:
         header = (
             "🚨 <b>СРОЧНО! НОВОЕ ОБЪЯВЛЕНИЕ (+ ДОЗВОН)!</b> 🚨"
@@ -125,8 +149,14 @@ class AlarmEngine:
             f"🔗 <a href=\"{html.escape(listing.url)}\">👉 ОТКРЫТЬ И НАПИСАТЬ ПРОДАВЦУ 👈</a>"
         )
 
-    def _build_inline_keyboard(self, listing: Listing) -> dict:
+    def _build_inline_keyboard(self, listing: Listing, is_read: bool = False) -> dict:
         short_id = listing.item_id[:48]
+        self.listing_urls[short_id] = listing.url
+        read_btn = (
+            {"text": "☑️ ПРОЧИТАНО", "callback_data": f"ack:{short_id}"}
+            if is_read
+            else {"text": "✅ ПРОЧИТАЛ", "callback_data": f"ack:{short_id}"}
+        )
         return {
             "inline_keyboard": [
                 [
@@ -136,23 +166,31 @@ class AlarmEngine:
                     }
                 ],
                 [
+                    read_btn,
                     {
-                        "text": "🛑 Я УВИДЕЛ — ОСТАНОВИТЬ ДОЗВОН И ПОВТОРЫ",
-                        "callback_data": f"ack:{short_id}",
-                    }
-                ],
-                [
-                    {
-                        "text": "🔄 ИСКАТЬ ЗАНОВО ПО ВСЕМ ПЛОЩАДКАМ",
+                        "text": "🔄 ИСКАТЬ ЗАНОВО",
                         "callback_data": "force_scan",
-                    }
+                    },
                 ],
             ]
         }
 
+    def build_read_keyboard_for_short_id(self, short_id: str) -> dict:
+        url = self.listing_urls.get(short_id)
+        rows = []
+        if url:
+            rows.append([{"text": "🚀 ОТКРЫТЬ ОБЪЯВЛЕНИЕ", "url": url}])
+        rows.append(
+            [
+                {"text": "☑️ ПРОЧИТАНО", "callback_data": f"ack:{short_id}"},
+                {"text": "🔄 ИСКАТЬ ЗАНОВО", "callback_data": "force_scan"},
+            ]
+        )
+        return {"inline_keyboard": rows}
+
     async def _alarm_loop(self, listing: Listing) -> None:
         short_id = listing.item_id[:48]
-        kb = self._build_inline_keyboard(listing)
+        kb = self._build_inline_keyboard(listing, is_read=False)
 
         logger.info(
             "НАЙДЕНО: [%s] %s (%s) -> %s",
@@ -166,7 +204,7 @@ class AlarmEngine:
         asyncio.create_task(self.trigger_telegram_voice_call(listing))
         await self.send_tg_message(self._build_card_html(listing, repeat_idx=0), reply_markup=kb)
 
-        # 2. Каждые SPAM_REPEAT_INTERVAL_SEC секунд шлем по ОДНОМУ сообщению и повторяем дозвон, пока не нажмут кнопку
+        # 2. Каждые SPAM_REPEAT_INTERVAL_SEC секунд шлем по ОДНОМУ сообщению и повторяем дозвон, пока не нажмут «✅ ПРОЧИТАЛ»
         for repeat in range(1, self.cfg.spam_max_repeats + 1):
             await asyncio.sleep(self.cfg.spam_repeat_interval_sec)
             if short_id not in self.active_alarms:
@@ -186,9 +224,9 @@ class AlarmEngine:
 
     def stop_alarm(self, short_id: str) -> bool:
         task = self.active_alarms.pop(short_id, None)
+        self.storage.acknowledge(short_id)
         if task:
             task.cancel()
-            self.storage.acknowledge(short_id)
             return True
         return False
 
@@ -198,4 +236,5 @@ class AlarmEngine:
             task.cancel()
             self.storage.acknowledge(short_id)
         self.active_alarms.clear()
+        self.storage.acknowledge_all()
         return count
