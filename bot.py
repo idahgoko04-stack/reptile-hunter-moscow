@@ -43,6 +43,7 @@ class ReptileHunterBot:
     async def handle_manual_force_scan(self, chat_id: str, show_all_even_if_seen: bool = False) -> None:
         """
         Принудительный поиск по всем площадкам по нажатию кнопки пользователем.
+        Всегда исключает товары, добавленные в ЧС («🚫 НЕ ДАРОМ / УСЛУГА»).
         """
         if self._scan_lock.locked():
             await self.alarm.send_tg_message(
@@ -57,7 +58,12 @@ class ReptileHunterBot:
                 reply_markup=MAIN_REPLY_KEYBOARD,
                 chat_id=chat_id,
             )
-            found = await self.scraper.poll_all(max_price_override=max(self.cfg.max_price_rub, 400))
+            raw_found = await self.scraper.poll_all(max_price_override=max(self.cfg.max_price_rub, 400))
+            # Исключаем товары из Чёрного списка ("НЕ ДАРОМ / УСЛУГА")
+            found = [
+                it for it in raw_found
+                if not self.storage.is_blacklisted(it.item_id, it.title)
+            ]
             if found:
                 self.last_found_listings = found
 
@@ -80,35 +86,31 @@ class ReptileHunterBot:
             if not found:
                 await self.alarm.send_tg_message(
                     "📭 <b>Все площадки проверены.</b>\n"
-                    f"В данный момент активных бесплатных/символических лотов (до {max(self.cfg.max_price_rub, 400)} ₽) в выдаче нет.\n"
+                    f"Активных бесплатных лотов (до {max(self.cfg.max_price_rub, 400)} ₽, кроме скрытых тобой в ЧС) сейчас нет.\n"
                     "Можешь нажать кнопку ниже в любой момент для повторной проверки.",
                     reply_markup=SCAN_INLINE_KEYBOARD,
                     chat_id=chat_id,
                 )
                 return
 
-            header = (
-                f"📋 <b>Все актуальные объявления в Москве сейчас ({len(found)} шт.):</b>\n"
+            intro = (
+                f"📋 <b>Актуальные лоты в Москве ({len(found)} шт., без скрытых в ЧС):</b>\n"
+                "Нажми <b>«🚫 НЕ ДАРОМ / УСЛУГА»</b> под любой карточкой, чтобы навсегда скрыть её:"
                 if show_all_even_if_seen
                 else f"✅ <b>Площадки проверены!</b> Новых лотов за последние секунды не появилось.\n"
-                     f"Вот <b>актуальные объявления ({len(found)} шт.)</b>, которые висят прямо сейчас:\n"
+                     f"Вот <b>актуальные объявления ({len(found)} шт.)</b> — ненужные можно сразу отправить в ЧС кнопкой <b>«🚫 НЕ ДАРОМ / УСЛУГА»</b>:"
             )
-            lines = [header]
-            for idx, it in enumerate(found[:8], 1):
-                lines.append(
-                    f"{idx}. {html.escape(it.category)}\n"
-                    f"📌 <b>{html.escape(it.title)}</b> — <code>{html.escape(it.price)}</code>\n"
-                    f"📍 {html.escape(it.location)} | 📡 {html.escape(it.source)}\n"
-                    f"🔗 <a href=\"{html.escape(it.url)}\">👉 Открыть объявление</a>\n"
+            await self.alarm.send_tg_message(intro, chat_id=chat_id)
+            for it in found[:5]:
+                await self.alarm.send_tg_message(
+                    self.alarm.build_card_html(it, is_digest=True),
+                    reply_markup=self.alarm.build_inline_keyboard(it, is_read=True),
+                    chat_id=chat_id,
                 )
-            await self.alarm.send_tg_message(
-                "\n".join(lines),
-                reply_markup=SCAN_INLINE_KEYBOARD,
-                chat_id=chat_id,
-            )
+                await asyncio.sleep(0.3)
 
     async def telegram_listener_loop(self) -> None:
-        """Слушает нажатия кнопки «✅ ПРОЧИТАЛ», принудительного поиска и команд в Telegram."""
+        """Слушает нажатия кнопок «✅ ПРОЧИТАЛ», «🚫 НЕ ДАРОМ / УСЛУГА», принудительного поиска и команд."""
         if not self.cfg.tg_bot_token:
             logger.warning("TG_BOT_TOKEN не задан в .env — отправка сообщений в Telegram ожидает настройки токена.")
             return
@@ -118,7 +120,8 @@ class ReptileHunterBot:
 
         if self.cfg.tg_chat_id:
             await self.alarm.send_tg_message(
-                "🟢 <b>Бот обновлён!</b> Добавлена кнопка <b>«✅ ПРОЧИТАЛ»</b> (под каждым сообщением и в нижнем меню) для мгновенной отметки и остановки повторов/дозвона:",
+                "🟢 <b>Бот обновлён!</b>\n"
+                "Под каждой карточкой теперь есть кнопка <b>«🚫 НЕ ДАРОМ / УСЛУГА»</b> — она навсегда блокирует мусорное объявление (по ID и названию), чтобы оно больше никогда не прилетало:",
                 reply_markup=MAIN_REPLY_KEYBOARD,
             )
             await self.alarm.send_tg_message(
@@ -159,6 +162,23 @@ class ReptileHunterBot:
                                     chat_id=chat_id,
                                     message_id=message_id,
                                     reply_markup=self.alarm.build_read_keyboard_for_short_id(short_id),
+                                )
+                        elif cb_data.startswith("ban:"):
+                            short_id = cb_data.split("ban:", 1)[1]
+                            self.alarm.ban_listing(short_id)
+                            self.last_found_listings = [
+                                it for it in self.last_found_listings
+                                if not it.item_id.startswith(short_id)
+                            ]
+                            await self._answer_callback(
+                                cb_id,
+                                "🚫 Добавлено в ЧС (Не даром / Услуга)! Это объявление больше никогда не прилетит.",
+                            )
+                            if chat_id and message_id:
+                                await self.alarm.edit_message_reply_markup(
+                                    chat_id=chat_id,
+                                    message_id=message_id,
+                                    reply_markup=self.alarm.build_banned_keyboard_for_short_id(short_id),
                                 )
                         elif cb_data == "read_all":
                             stopped_cnt = self.alarm.stop_all_alarms()
@@ -206,8 +226,8 @@ class ReptileHunterBot:
                     if text.startswith("/start"):
                         await self.alarm.send_tg_message(
                             "🦎 <b>Охотник за террариумами и ящерицами (Москва) активен!</b>\n\n"
-                            "Режим: <b>1 сообщение с повтором каждые 15 сек + голосовой дозвон в Telegram</b>.\n"
-                            "Как только увидел объявление — жми <b>«✅ ПРОЧИТАЛ»</b>, чтобы остановить повторы и дозвон:",
+                            "• <b>«✅ ПРОЧИТАЛ»</b> — останавливает повторы и дозвон.\n"
+                            "• <b>«🚫 НЕ ДАРОМ / УСЛУГА»</b> — навсегда кидает объявление в ЧС, чтобы оно больше никогда не прилетало:",
                             reply_markup=MAIN_REPLY_KEYBOARD,
                             chat_id=chat_id,
                         )
@@ -239,10 +259,12 @@ class ReptileHunterBot:
                         asyncio.create_task(self.handle_manual_force_scan(chat_id, show_all_even_if_seen=True))
                     elif text.startswith("/status") or "статус" in low_text:
                         seen_total = self.storage.count_seen()
+                        banned_total = self.storage.count_blacklisted()
                         active_cnt = len(self.alarm.active_alarms)
                         await self.alarm.send_tg_message(
                             f"📊 <b>Статус мониторинга (Москва):</b>\n"
                             f"• Реальных объявлений в базе: <b>{seen_total}</b>\n"
+                            f"• Заблокировано в ЧС («Не даром / Услуга»): <b>{banned_total}</b>\n"
                             f"• Активных непрочитанных дозвонов: <b>{active_cnt}</b>\n"
                             f"• Авто-интервал опроса: <b>каждые {self.cfg.poll_interval_sec} сек.</b>\n"
                             f"• Лимит цены (даром / символическая): <b>до {self.cfg.max_price_rub} ₽</b>",
@@ -254,14 +276,18 @@ class ReptileHunterBot:
                             "🔎 <i>Ищу самое свежее реальное объявление в Москве...</i>",
                             chat_id=chat_id,
                         )
-                        live_items = self.last_found_listings or await self.scraper.poll_all(max_price_override=500)
+                        raw_live = self.last_found_listings or await self.scraper.poll_all(max_price_override=500)
+                        live_items = [
+                            it for it in raw_live
+                            if not self.storage.is_blacklisted(it.item_id, it.title)
+                        ]
                         if live_items:
                             real_item = live_items[0]
                             self.alarm.stop_alarm(real_item.item_id[:48])
                             self.alarm.start_alarm(real_item)
                         else:
                             await self.alarm.send_tg_message(
-                                "Сейчас в выдаче до 500 ₽ нет активных карточек — жду появления нового объявления.",
+                                "Сейчас в выдаче до 500 ₽ (кроме скрытых в ЧС) нет активных карточек — жду появления нового объявления.",
                                 reply_markup=SCAN_INLINE_KEYBOARD,
                                 chat_id=chat_id,
                             )
@@ -273,7 +299,11 @@ class ReptileHunterBot:
 
     async def run_single_scan(self, is_initial_seed: bool = False) -> list[Listing]:
         logger.info("Сканирую площадки Москвы (Юла, Авито, ВК, Telegram)...")
-        found = await self.scraper.poll_all()
+        raw_found = await self.scraper.poll_all()
+        found = [
+            it for it in raw_found
+            if not self.storage.is_blacklisted(it.item_id, it.title)
+        ]
         if found:
             self.last_found_listings = found
 
@@ -289,19 +319,19 @@ class ReptileHunterBot:
 
         if is_initial_seed and not self.alert_on_first_scan:
             logger.info(
-                "Первый запуск: найдено %d реальных объявлений. Отправляю сводку в Telegram.",
+                "Первый запуск: найдено %d реальных объявлений. Отправляю карточки в Telegram.",
                 len(new_items),
             )
-            lines = [
+            await self.alarm.send_tg_message(
                 f"🦎 <b>Реальные объявления в Москве (до {self.cfg.max_price_rub} ₽), которые висят прямо сейчас:</b>\n"
-            ]
-            for idx, it in enumerate(new_items[:5], 1):
-                lines.append(
-                    f"{idx}. <b>{html.escape(it.title)}</b> — <code>{html.escape(it.price)}</code>\n"
-                    f"📍 {html.escape(it.location)} | <a href=\"{html.escape(it.url)}\">👉 Прямая ссылка на объявление</a>\n"
+                "Лишние или не бесплатные лоты можешь сразу скрыть кнопкой <b>«🚫 НЕ ДАРОМ / УСЛУГА»</b>:"
+            )
+            for it in new_items[:5]:
+                await self.alarm.send_tg_message(
+                    self.alarm.build_card_html(it, is_digest=True),
+                    reply_markup=self.alarm.build_inline_keyboard(it, is_read=True),
                 )
-            lines.append("\n🔔 <i>Начиная с этой секунды любое НОВОЕ объявление запустит спам одним сообщением + дозвон!</i>")
-            await self.alarm.send_tg_message("\n".join(lines), reply_markup=SCAN_INLINE_KEYBOARD)
+                await asyncio.sleep(0.3)
         else:
             for item in new_items:
                 self.alarm.start_alarm(item)
